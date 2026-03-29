@@ -4,9 +4,11 @@ let { postUserValidator, validateResult } = require('../utils/validatorHandler')
 let userController = require('../controllers/users')
 let cartModel = require('../schemas/cart');
 let { checkLogin, checkRole } = require('../utils/authHandler.js')
-
+let { generateRandomPassword, parseUsersData } = require('../utils/importUsersHandler')
+let { sendPasswordEmail } = require('../utils/sendMailHandler')
 
 let userModel = require("../schemas/users");
+let roleModel = require("../schemas/roles");
 const { default: mongoose } = require("mongoose");
 //- Strong password
 
@@ -96,6 +98,95 @@ router.delete("/:id", async function (req, res, next) {
     res.send(updatedItem);
   } catch (err) {
     res.status(400).send({ message: err.message });
+  }
+});
+
+// Import users from data
+router.post("/import", async function (req, res, next) {
+  let session = await mongoose.startSession();
+  session.startTransaction();
+  
+  try {
+    // Parse user data from request
+    const usersData = parseUsersData(req.body.data);
+    
+    if (!usersData || usersData.length === 0) {
+      return res.status(400).send({ message: "No valid user data provided" });
+    }
+
+    // Get user role from database
+    const userRole = await roleModel.findOne({ name: "user" });
+    if (!userRole) {
+      session.abortTransaction();
+      session.endSession();
+      return res.status(400).send({ message: "User role not found in database" });
+    }
+
+    const results = {
+      success: [],
+      errors: []
+    };
+
+    // Import each user
+    for (const userData of usersData) {
+      try {
+        // Generate random password
+        const randomPassword = generateRandomPassword(16);
+
+        // Create user
+        const newUser = await userController.CreateAnUser(
+          userData.username,
+          randomPassword,
+          userData.email,
+          userRole._id,
+          session
+        );
+
+        // Create cart for user
+        const newCart = new cartModel({
+          user: newUser._id
+        });
+        await newCart.save({ session });
+
+        // Send password email
+        try {
+          await sendPasswordEmail(userData.email, userData.username, randomPassword);
+        } catch (emailError) {
+          console.error(`Failed to send email to ${userData.email}:`, emailError);
+          // Don't fail the whole operation if email fails
+        }
+
+        results.success.push({
+          username: userData.username,
+          email: userData.email,
+          message: "User created successfully and email sent"
+        });
+
+      } catch (userError) {
+        results.errors.push({
+          username: userData.username,
+          email: userData.email,
+          error: userError.message
+        });
+      }
+    }
+
+    // Commit transaction
+    await session.commitTransaction();
+    session.endSession();
+
+    res.send({
+      message: `Import completed: ${results.success.length} users created, ${results.errors.length} errors`,
+      data: results
+    });
+
+  } catch (err) {
+    await session.abortTransaction();
+    session.endSession();
+    res.status(400).send({ 
+      message: "Import failed",
+      error: err.message 
+    });
   }
 });
 
